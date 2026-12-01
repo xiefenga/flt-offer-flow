@@ -456,7 +456,10 @@ const App = () => {
   });
   const [original, setOriginal] = useState<Record<string, string>>({});
   const [editId, setEditId] = useState<string | null>(null);
-  const [resendTarget, setResendTarget] = useState<Log | null>(null);
+  const [resendTarget, setResendTarget] = useState<Pick<
+    Log,
+    "id" | "name" | "recipient" | "subject"
+  > | null>(null);
   const [removeTarget, setRemoveTarget] = useState<Log | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [values, setValues] = useState(initialValues);
@@ -477,8 +480,18 @@ const App = () => {
   const [sending, setSending] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [savedSettings, setSavedSettings] = useState<Settings | null>(null);
+  const [syncingReplies, setSyncingReplies] = useState(false);
+  const detailId = React.useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    detailId.current = drawer === "记录详情" ? record?.id : undefined;
+  }, [drawer, record?.id]);
   const needsPassword =
     !savedSettings?.hasPassword ||
+    Boolean(
+      settings?.imapHost &&
+      (settings.imapHost !== savedSettings.imapHost ||
+        settings.imapPort !== savedSettings.imapPort),
+    ) ||
     (["host", "port", "mode", "user"] as const).some(
       (key) => settings?.[key] !== savedSettings[key],
     );
@@ -564,6 +577,27 @@ const App = () => {
   const [history, setHistory] = useState<State["history"]>([]);
   const filtered = filterHistory(history, filter);
   const [busy, setBusy] = useState(false);
+  async function syncReplies(manual: boolean) {
+    setSyncingReplies(true);
+    try {
+      const added = await api.syncReplies();
+      setHistory((await api.state()).history);
+      const id = detailId.current;
+      if (id) {
+        const { replies } = await api.record(id);
+        setRecord((current) =>
+          current?.id === id ? { ...current, replies } : current,
+        );
+      }
+      if (manual) {
+        toast.success(added ? `已关联 ${added} 封来信` : "没有新的关联来信");
+      }
+    } catch (error) {
+      toast.error(String(error).replace(/^.*Error: /, ""));
+    } finally {
+      setSyncingReplies(false);
+    }
+  }
   const [settingsDirty, setSettingsDirty] = useState(false);
   useEffect(() => {
     api
@@ -577,6 +611,9 @@ const App = () => {
         setMail(data.template);
         setNotice(data.notice);
         setHistory(data.history);
+        if (data.settings.imapHost) {
+          void syncReplies(false);
+        }
       })
       .catch((e) => toast.error(String(e)));
   }, []);
@@ -848,6 +885,15 @@ const App = () => {
                       >
                         新增
                       </Button>
+                      {savedSettings?.imapHost && (
+                        <Button
+                          loading={syncingReplies}
+                          disabled={busy || syncingReplies}
+                          onClick={() => void syncReplies(true)}
+                        >
+                          同步回复
+                        </Button>
+                      )}
                     </div>
                   </EditorForm>
                 </ContentHeader>
@@ -1003,6 +1049,7 @@ const App = () => {
                         ...settings,
                         password,
                         port: String(settings.port || ""),
+                        imapPort: String(settings.imapPort || ""),
                       }}
                       onSubmit={() => {
                         void run(async () => {
@@ -1129,6 +1176,42 @@ const App = () => {
                           </Form.Field>
                         </div>
                       </Card>
+                      <Card title="接收回复">
+                        <div {...p(s.grid)}>
+                          <Field
+                            name="imapHost"
+                            label="IMAP 服务器"
+                            placeholder="选填，例如 imap.example.com"
+                            required={false}
+                            validate={(v) =>
+                              /[\s/]/.test(v)
+                                ? "请输入有效的 IMAP 主机名"
+                                : undefined
+                            }
+                            value={settings.imapHost}
+                            onChange={(v) => changeConfig("imapHost", v)}
+                          />
+                          {settings.imapHost && (
+                            <Field
+                              name="imapPort"
+                              label="IMAP 端口（TLS）"
+                              placeholder="例如 993"
+                              type="number"
+                              validate={(v) =>
+                                Number.isInteger(Number(v)) &&
+                                Number(v) >= 1 &&
+                                Number(v) <= 65535
+                                  ? undefined
+                                  : "IMAP 端口须为 1 至 65535 的整数"
+                              }
+                              value={String(settings.imapPort || "")}
+                              onChange={(v) =>
+                                changeConfig("imapPort", Number(v))
+                              }
+                            />
+                          )}
+                        </div>
+                      </Card>
                       <div {...p(s.row)}>
                         <Button
                           htmlType="submit"
@@ -1153,7 +1236,7 @@ const App = () => {
                     <>
                       <Table<Log>
                         rowKey="id"
-                        scroll={{ x: 1920 }}
+                        scroll={{ x: 2025 }}
                         variant="outlined"
                         dataSource={filtered}
                         pagination={{
@@ -1206,6 +1289,13 @@ const App = () => {
                             width: 110,
                             dataIndex: "status",
                             render: (_, r) => <Status value={r.status} />,
+                          },
+                          {
+                            title: "候选人回复",
+                            dataIndex: "replyCount",
+                            width: 105,
+                            align: "center",
+                            render: (count) => (count ? `回复 ${count}` : "—"),
                           },
                           {
                             title: "公司",
@@ -1706,6 +1796,37 @@ const App = () => {
               {...p(s.mailPaper)}
               dangerouslySetInnerHTML={{ __html: record.html }}
             />
+            {record.status !== "待发送" && (
+              <section aria-label="往来邮件">
+                <div {...p(s.row)}>
+                  <h3>往来邮件</h3>
+                  {action("手动关联邮件", async () => {
+                    const added = await api.importReply(record.id);
+                    if (added === null) {
+                      return;
+                    }
+                    setRecord(await api.record(record.id));
+                    setHistory((await api.state()).history);
+                    toast.success(added ? "来信已关联" : "这封来信已关联");
+                  })}
+                </div>
+                {record.replies.length === 0 && (
+                  <p {...p(s.muted)}>暂无关联来信</p>
+                )}
+                {record.replies.map((reply) => (
+                  <article key={reply.id} {...p(s.reply)}>
+                    <div {...p(s.row)}>
+                      <strong>{reply.kind}</strong>
+                      <span>{reply.sender}</span>
+                      <time dateTime={reply.time}>
+                        {formatDateTime(reply.time)}
+                      </time>
+                    </div>
+                    <p {...p(s.text)}>{reply.body}</p>
+                  </article>
+                ))}
+              </section>
+            )}
           </article>
         )}
         {drawer && resendDialog}

@@ -1,6 +1,6 @@
 {
   "name": "offer-flow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "本地录用通知书生成与企业 SMTP 发信客户端",
   "type": "module",
@@ -19,7 +19,9 @@
   },
   "dependencies": {
     "html-to-text": "^10.0.1",
+    "imapflow": "^2.12.2",
     "nodemailer": "^10.6.1",
+    "postal-mime": "^4.2.1",
     "sanitize-html": "^2.18.2"
   },
   "devDependencies": {
@@ -44,12 +46,12 @@
     "electron": "^45.4.1",
     "electron-builder": "^26.18.0",
     "eslint-plugin-perfectionist": "^5.14.0",
+    "hoodiecrow-imap": "^3.3.1",
     "lucide-react": "1.77.0",
     "motion": "^14.14.0",
     "oxfmt": "^0.79.0",
     "oxlint": "^1.94.0",
     "pdfjs-dist": "^6.5.438",
-    "postal-mime": "^4.2.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "smtp-server": "^3.21.7",

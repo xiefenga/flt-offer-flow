@@ -5,8 +5,9 @@ import { once } from "node:events";
 import PostalMime from "postal-mime";
 import assert from "node:assert/strict";
 import { SMTPServer } from "smtp-server";
+import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
-// Uses an isolated Electron profile and a TLS SMTP listener on loopback.
 import {
   _electron,
   type ElectronApplication,
@@ -14,6 +15,23 @@ import {
 } from "@playwright/test";
 
 import fields from "../templates/fields.json" with { type: "json" };
+
+import type { Server } from "node:net";
+
+type ImapFixture = {
+  server: Server;
+  listen(port: number, host: string): void;
+  close(cb: () => void): void;
+  appendMessage(
+    folder: string,
+    flags: string[],
+    date: Date,
+    raw: string,
+  ): unknown;
+};
+const createImapFixture = createRequire(import.meta.url)("hoodiecrow-imap") as (
+  options: object,
+) => ImapFixture;
 
 async function assertPopupFits(popup: Locator) {
   await popup.waitFor();
@@ -39,6 +57,7 @@ async function assertPopupFits(popup: Locator) {
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "offer-flow-test-"));
   let server: SMTPServer | undefined;
+  let imap: ImapFixture | undefined;
   let app: ElectronApplication | undefined;
   let raw = "";
   let rejectManager = false;
@@ -99,6 +118,38 @@ async function main() {
         stream.on("end", cb);
       },
     });
+    imap = createImapFixture({
+      secureConnection: true,
+      credentials: { key: fs.readFileSync(key), cert: fs.readFileSync(cert) },
+      users: { user: { password: "test-secret" } },
+    });
+    imap.listen(0, "127.0.0.1");
+    await once(imap.server, "listening");
+    const inboxAddress = imap.server.address();
+    assert.ok(inboxAddress && typeof inboxAddress === "object");
+    const appendReply = (
+      id: string,
+      sender: string,
+      headers: string,
+      body: string,
+    ) => {
+      imap!.appendMessage(
+        "INBOX",
+        [],
+        new Date(),
+        [
+          "From: " + sender,
+          "To: hr@example.test",
+          "Subject: Re: Offer",
+          "Message-ID: <" + id + "@example.test>",
+          headers,
+          "Content-Type: text/plain; charset=utf-8",
+          "Content-Transfer-Encoding: base64",
+          "",
+          Buffer.from(body).toString("base64"),
+        ].join("\r\n"),
+      );
+    };
     server.listen(0, "127.0.0.1");
     await once(server.server, "listening");
     const address = server.server.address();
@@ -275,11 +326,18 @@ async function main() {
     const encryption = page.getByRole("combobox", { name: "连接加密" });
     await encryption.click();
     await page.getByRole("option", { name: "STARTTLS", exact: true }).click();
-    assert.equal(await page.getByLabel("端口").inputValue(), "587");
+    assert.equal(await page.getByLabel(/^端口/).inputValue(), "587");
     await encryption.click();
     await page.getByRole("option", { name: "TLS", exact: true }).click();
-    assert.equal(await page.getByLabel("端口").inputValue(), "465");
-    await page.getByLabel("端口").fill(String(address.port));
+    assert.equal(await page.getByLabel(/^端口/).inputValue(), "465");
+    await page.getByLabel(/^端口/).fill(String(address.port));
+    await page.getByLabel("IMAP 服务器").fill("127.0.0.1");
+    await page.getByLabel("IMAP 端口（TLS）").fill("65536");
+    await page.getByRole("button", { name: "保存设置" }).click();
+    await page
+      .getByText("IMAP 端口须为 1 至 65535 的整数", { exact: true })
+      .waitFor();
+    await page.getByLabel("IMAP 端口（TLS）").fill(String(inboxAddress.port));
     await page.getByLabel("登录账号").fill("user");
     await page.getByLabel("客户端授权码").fill("test-secret");
     await page.getByRole("button", { name: "显示授权码" }).click();
@@ -289,12 +347,12 @@ async function main() {
     );
     await page.getByRole("button", { name: "隐藏授权码" }).click();
     await page.getByLabel("发件邮箱").fill("hr@example.test");
-    await page.getByLabel("端口").fill("65536");
+    await page.getByLabel(/^端口/).fill("65536");
     await page.getByRole("button", { name: "保存设置" }).click();
     await page
       .getByText("端口须为 1 至 65535 的整数", { exact: true })
       .waitFor();
-    await page.getByLabel("端口").fill(String(address.port));
+    await page.getByLabel(/^端口/).fill(String(address.port));
     const ccInput = page.getByRole("textbox", { name: "抄送邮箱" });
     await ccInput.fill("bad-email");
     await page.getByRole("button", { name: "保存设置", exact: true }).click();
@@ -939,6 +997,44 @@ async function main() {
     const secondMessage = await PostalMime.parse(
       raw.slice(firstMessage.length),
     );
+    assert.ok(delivered.messageId && secondMessage.messageId);
+    assert.notEqual(delivered.messageId, secondMessage.messageId);
+    appendReply(
+      "first",
+      "candidate@example.test",
+      "In-Reply-To: " + delivered.messageId,
+      "请问报到时间可以调整吗？",
+    );
+    appendReply(
+      "second",
+      "candidate@example.test",
+      "References: " + secondMessage.messageId,
+      "我已收到新版。",
+    );
+    appendReply(
+      "cc",
+      "manager@example.test",
+      "References: <first@example.test>",
+      "同事已知悉。",
+    );
+    appendReply(
+      "auto",
+      "candidate@example.test",
+      "In-Reply-To: " +
+        delivered.messageId +
+        "\r\nAuto-Submitted: auto-replied",
+      "休假自动回复",
+    );
+    appendReply(
+      "unrelated",
+      "candidate@example.test",
+      "References: <other@example.test>",
+      "无关来信",
+    );
+    await page.getByRole("button", { name: "同步回复" }).click();
+    await page.getByRole("cell", { name: "回复 2", exact: true }).waitFor();
+    await page.getByRole("button", { name: "同步回复" }).click();
+    await page.getByText("没有新的关联来信", { exact: true }).waitFor();
     assert.equal(secondMessage.subject, delivered.subject);
     assert.equal(secondMessage.text, delivered.text);
     assert.deepEqual(secondMessage.to, delivered.to);
@@ -972,6 +1068,17 @@ async function main() {
       );
     }, beforeResend.id);
     await actionsCell.getByRole("button", { name: "查看详情" }).click();
+    const correspondence = detailsDrawer.getByRole("region", {
+      name: "往来邮件",
+    });
+    await correspondence
+      .getByText("请问报到时间可以调整吗？", { exact: true })
+      .waitFor();
+    await correspondence.getByText("我已收到新版。", { exact: true }).waitFor();
+    await correspondence.getByText("其他来信", { exact: true }).waitFor();
+    await correspondence.getByText("自动邮件", { exact: true }).waitFor();
+    assert.equal(await correspondence.getByRole("article").count(), 4);
+    assert.equal(await correspondence.getByText("无关来信").count(), 0);
     const refresh = detailsDrawer.getByRole("button", {
       name: "更新邮件和 PDF",
     });
@@ -1019,12 +1126,39 @@ async function main() {
     );
     assert.equal(partial.status, "待核实");
     assert.deepEqual(envelope, ["candidate@example.test"]);
+    appendReply(
+      "restart",
+      "candidate@example.test",
+      "In-Reply-To: " +
+        secondMessage.messageId.replace("<", "<abcdef0123456789+"),
+      "确认可以按时报到。",
+    );
+    await app.close();
+    // The previous matcher skipped this Tencent reply and advanced past its UID.
+    const legacy = new DatabaseSync(path.join(dir, "offers.sqlite"));
+    try {
+      const updated = legacy
+        .prepare(
+          "UPDATE config SET value=json_object('validity',json_extract(value,'$.validity'),'uid',json_extract(value,'$.uid')+1) WHERE key LIKE 'imap-cursor:%'",
+        )
+        .run();
+      assert.equal(updated.changes, 1);
+    } finally {
+      legacy.close();
+    }
+    app = await launch();
+    page = await app.firstWindow();
+    await page.getByRole("cell", { name: "回复 3", exact: true }).waitFor();
+    await page.getByRole("cell", { name: "待核实", exact: true }).waitFor();
     console.log(
-      "Desktop, template persistence, TLS SMTP, PDF export, attachment identity and history verified.",
+      "IMAP replies, desktop, template persistence, TLS SMTP, PDF export, attachment identity and history verified.",
     );
   } finally {
     if (app) {
       await app.close().catch(() => {});
+    }
+    if (imap) {
+      await new Promise<void>(imap.close.bind(imap));
     }
     if (server) {
       await new Promise<void>(server.close.bind(server));

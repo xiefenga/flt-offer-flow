@@ -1,9 +1,13 @@
+const { randomUUID } = require("node:crypto");
 const { parseCc } = require("../shared/validation.mjs");
 function historyStore(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,created TEXT,recipient TEXT,subject TEXT,sender TEXT,status TEXT NOT NULL,detail TEXT,template_hash TEXT NOT NULL,attempt_cc TEXT);
     CREATE TABLE IF NOT EXISTS offer_snapshot(id TEXT PRIMARY KEY REFERENCES history(id), name TEXT NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL, html TEXT NOT NULL, filename TEXT NOT NULL, pdf BLOB NOT NULL,form_data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history_event(id INTEGER PRIMARY KEY, offer_id TEXT NOT NULL REFERENCES history(id), time TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS offer_delivery(message_id TEXT PRIMARY KEY, offer_id TEXT NOT NULL REFERENCES history(id));
+    CREATE TABLE IF NOT EXISTS offer_reply(message_id TEXT PRIMARY KEY, offer_id TEXT NOT NULL REFERENCES history(id), sender TEXT NOT NULL, time TEXT NOT NULL, body TEXT NOT NULL, kind TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS reply_offer ON offer_reply(offer_id,kind);
     CREATE INDEX IF NOT EXISTS history_event_offer ON history_event(offer_id,id);
   `);
   const event = db.prepare(
@@ -20,7 +24,15 @@ function historyStore(db) {
       throw error;
     }
   }
-  function transition(id, previous, status, detail, sender = null, cc = null) {
+  function transition(
+    id,
+    previous,
+    status,
+    detail,
+    sender = null,
+    cc = null,
+    messageId = null,
+  ) {
     atomic(() => {
       const changed = db
         .prepare(
@@ -29,6 +41,11 @@ function historyStore(db) {
         .run(status, detail, sender, cc, id, previous);
       if (!changed.changes) {
         throw Error("记录状态已变更，请刷新后重试");
+      }
+      if (messageId) {
+        db.prepare(
+          "INSERT INTO offer_delivery(message_id,offer_id) VALUES (?,?)",
+        ).run(messageId, id);
       }
       event.run(id, new Date().toISOString(), status, detail);
     });
@@ -63,15 +80,56 @@ function historyStore(db) {
     }
     return { html: snapshot.html, pdf: Buffer.from(snapshot.pdf) };
   }
+  const recipientById = db.prepare("SELECT recipient FROM history WHERE id=?");
+  const match = db.prepare(`
+    SELECT DISTINCT offer_id FROM (
+      SELECT offer_id FROM offer_delivery WHERE message_id IN (SELECT value FROM json_each($deliveryIds))
+      UNION ALL
+      SELECT offer_id FROM offer_reply WHERE message_id IN (SELECT value FROM json_each($ids))
+    ) LIMIT 2`);
   return {
+    replyTargets(ids) {
+      if (!ids.length) {
+        return [];
+      }
+      // Tencent Exmail can prepend a 16-digit hex tag to our outbound UUID.
+      // Incoming message IDs still match verbatim, including legitimate plus signs.
+      const deliveryIds = ids.map((id) =>
+        id.replace(/^<[a-f0-9]{16}\+(?=[a-f0-9-]{36}@)/i, "<"),
+      );
+      return match
+        .all({
+          ids: JSON.stringify(ids),
+          deliveryIds: JSON.stringify(deliveryIds),
+        })
+        .map((row) => row.offer_id);
+    },
+    addReply(id, messageId, sender, time, body, automated) {
+      const { recipient } = recipientById.get(id);
+      const kind = automated
+        ? "自动邮件"
+        : recipient.toLowerCase() === sender.toLowerCase()
+          ? "候选人回复"
+          : "其他来信";
+      return db
+        .prepare(
+          "INSERT INTO offer_reply(message_id,offer_id,sender,time,body,kind) VALUES (?,?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING",
+        )
+        .run(messageId, id, sender, time, body, kind).changes;
+    },
     list: () =>
       db
         .prepare(
-          "SELECT h.*,h.attempt_cc AS cc,s.filename,s.name,s.role,json_extract(s.form_data,'$.company') AS company,json_extract(s.form_data,'$.department') AS department,json_extract(s.form_data,'$.arrival') AS arrival FROM history h JOIN offer_snapshot s USING(id) ORDER BY h.rowid DESC",
+          "SELECT h.*,h.attempt_cc AS cc,(SELECT count(*) FROM offer_reply WHERE offer_id=h.id AND kind='候选人回复') AS replyCount,s.filename,s.name,s.role,json_extract(s.form_data,'$.company') AS company,json_extract(s.form_data,'$.department') AS department,json_extract(s.form_data,'$.arrival') AS arrival FROM history h JOIN offer_snapshot s USING(id) ORDER BY h.rowid DESC",
         )
         .all(),
     detail: (id) => ({
       ...get(id),
+      replies: db
+        .prepare(
+          "SELECT message_id AS id, sender, time, body, kind FROM offer_reply WHERE offer_id=? ORDER BY time, rowid",
+        )
+        .all(id),
       events: db
         .prepare(
           "SELECT time,status,detail FROM history_event WHERE offer_id=? ORDER BY id",
@@ -183,7 +241,8 @@ function historyStore(db) {
         throw Error(parsed.error);
       }
       const cc = parsed.addresses.join(", ");
-      const item = { ...row, ...payload(id), cc };
+      const messageId = `<${randomUUID()}@${sender.split("@")[1]}>`;
+      const item = { ...row, ...payload(id), cc, messageId };
       transition(
         id,
         row.status,
@@ -194,6 +253,7 @@ function historyStore(db) {
           (cc || "无"),
         sender,
         cc,
+        messageId,
       );
       return item;
     },

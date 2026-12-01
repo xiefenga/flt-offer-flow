@@ -3,6 +3,8 @@ export type Notice = Record<keyof typeof layoutFields, number | null> & {
   richText: string;
 };
 export type Settings = {
+  imapHost: string;
+  imapPort: number;
   host: string;
   port: number;
   mode: string;
@@ -35,8 +37,16 @@ export type Log = {
   role: string | null;
   status: "待发送" | "发送中" | "已发送" | "失败" | "待核实";
   detail: string;
+  replyCount: number;
 };
-export type RecordDetail = Log & {
+export type RecordDetail = Omit<Log, "replyCount"> & {
+  replies: {
+    id: string;
+    sender: string;
+    time: string;
+    body: string;
+    kind: string;
+  }[];
   templatesChanged: boolean;
   hasNewTemplateImages?: boolean;
   html: string;
@@ -75,6 +85,8 @@ declare global {
       renderPreview(layout: Notice): Promise<Uint8Array>;
       saveSettings(input: Settings & { password: string }): Promise<Settings>;
       verify(): Promise<void>;
+      syncReplies(): Promise<number>;
+      importReply(id: string): Promise<number | null>;
       previewMail(template: Mail): Promise<{ subject: string; html: string }>;
       renameTemplate(
         kind: "mail" | "notice",

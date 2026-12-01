@@ -7,6 +7,8 @@ const methods = [
   "renderPreview",
   "saveSettings",
   "verify",
+  "syncReplies",
+  "importReply",
   "previewMail",
   "renameTemplate",
   "readTemplate",

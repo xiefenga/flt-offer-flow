@@ -445,6 +445,7 @@ export const s = stylex.create({
     lineHeight: 1.65,
     overflowWrap: "anywhere",
   },
+  reply: { borderTop: "1px solid #dde3dd", paddingBlock: 13 },
   item: {
     borderTop: "1px solid #dde3dd",
     paddingBlock: 13,

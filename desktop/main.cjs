@@ -24,8 +24,12 @@ const {
 } = require("./offer.cjs");
 
 const { historyStore } = require("./history.cjs");
+const { syncInbox, importReply } = require("./replies.cjs");
+const syncing = new Map();
 let db, win, history, tempDir, templates;
 const blankSettings = {
+  imapHost: "",
+  imapPort: 993,
   host: "",
   port: 465,
   mode: "tls",
@@ -44,19 +48,21 @@ const put = (key, value) =>
     .run(key, JSON.stringify(value));
 function settingsView() {
   const { secret, ...settings } = get("smtp", blankSettings);
-  return { ...settings, hasPassword: Boolean(secret) };
+  return { ...blankSettings, ...settings, hasPassword: Boolean(secret) };
+}
+function mailboxPassword(config) {
+  try {
+    return safeStorage.decryptString(Buffer.from(config.secret, "base64"));
+  } catch {
+    throw Error("请到「邮箱设置」重新填写并保存授权码。");
+  }
 }
 function smtp() {
   const config = get("smtp", null);
   if (!config) {
     throw Error("请先到「邮箱设置」保存发件邮箱。");
   }
-  let password;
-  try {
-    password = safeStorage.decryptString(Buffer.from(config.secret, "base64"));
-  } catch {
-    throw Error("请到「邮箱设置」重新填写并保存授权码。");
-  }
+  const password = mailboxPassword(config);
   const transport = nodemailer.createTransport({
     host: config.host,
     port: config.port,
@@ -181,6 +187,7 @@ async function deliver(id, resend = false) {
   try {
     result = await transport.sendMail({
       from,
+      messageId: item.messageId,
       to: { address: item.recipient, name: item.name },
       cc: item.cc
         ? item.cc.split(", ").map((address) => ({ address }))
@@ -263,6 +270,17 @@ const handlers = {
       throw Error("请检查 SMTP 配置");
     }
     const old = get("smtp", {});
+    const imapHost = (input.imapHost ?? old.imapHost ?? "").trim();
+    const imapPort = Number(input.imapPort ?? old.imapPort ?? 993);
+    if (
+      imapHost &&
+      (/[\s/]/.test(imapHost) ||
+        !Number.isInteger(imapPort) ||
+        imapPort < 1 ||
+        imapPort > 65535)
+    ) {
+      throw Error("请检查 IMAP 服务器和 TLS 端口");
+    }
     let secret = old.secret;
     if (password) {
       if (
@@ -278,7 +296,8 @@ const handlers = {
       old.host !== host ||
       old.user !== user ||
       old.port !== port ||
-      old.mode !== mode
+      old.mode !== mode ||
+      (imapHost && (old.imapHost !== imapHost || old.imapPort !== imapPort))
     ) {
       throw Error("首次配置或变更服务器时，请重新填写授权码");
     }
@@ -289,6 +308,8 @@ const handlers = {
     put("smtp", {
       host,
       port,
+      imapHost,
+      imapPort: imapHost ? imapPort : 993,
       mode,
       user,
       from,
@@ -297,6 +318,39 @@ const handlers = {
       secret,
     });
     return settingsView();
+  },
+  syncReplies: async () => {
+    const config = get("smtp", {});
+    if (!config.imapHost) {
+      throw Error("请先到「邮箱设置」填写 IMAP 服务器。");
+    }
+    const key = JSON.stringify([config.imapHost, config.imapPort, config.user]);
+    if (!syncing.has(key)) {
+      syncing.set(
+        key,
+        syncInbox(config, mailboxPassword(config), history, get, put).finally(
+          () => syncing.delete(key),
+        ),
+      );
+    }
+    return syncing.get(key);
+  },
+  importReply: async (id) => {
+    if (history.detail(id).status === "待发送") {
+      throw Error("请先发送这份 Offer");
+    }
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: "关联回复邮件",
+      properties: ["openFile"],
+      filters: [{ name: "邮件", extensions: ["eml"] }],
+    });
+    if (canceled || !filePaths[0]) {
+      return null;
+    }
+    if ((await fs.promises.stat(filePaths[0])).size > 32 * 1024 * 1024) {
+      throw Error("请选择 32 MB 以内的邮件文件");
+    }
+    return importReply(history, id, await fs.promises.readFile(filePaths[0]));
   },
   verify: async () => {
     const { transport } = smtp();
