@@ -673,6 +673,13 @@ const App = () => {
       {title}
     </Button>
   );
+  async function editOffer(id: string) {
+    const { values } = await api.draft(id);
+    setEditId(id);
+    setOriginal(values);
+    setValues(values);
+    setDrawer("编辑 Offer");
+  }
   const currentCc = (recipient: string) =>
     parseCc(savedSettings?.cc, recipient).addresses.join(", ");
   const resendCc = resendTarget ? currentCc(resendTarget.recipient) : "";
@@ -710,7 +717,7 @@ const App = () => {
     >
       {resendTarget && (
         <p>
-          将使用当前发件账号，把「{resendTarget.subject}」的原邮件正文和 PDF
+          将使用当前发件账号，把当前保存的「{resendTarget.subject}」正文和 PDF
           再次发送至 {resendTarget.recipient}
           {resendCc && "，抄送至 " + resendCc}。
         </p>
@@ -1362,8 +1369,23 @@ const App = () => {
                                     })
                                   }
                                 >
-                                  查看详情
+                                  详情
                                 </Button>
+                                {["待发送", "已发送"].includes(r.status) && (
+                                  <>
+                                    <Divider orientation="vertical" />
+                                    <Button
+                                      type="link"
+                                      size="small"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void run(() => editOffer(r.id))
+                                      }
+                                    >
+                                      编辑
+                                    </Button>
+                                  </>
+                                )}
                                 {r.status === "已发送" && (
                                   <>
                                     <Divider orientation="vertical" />
@@ -1379,23 +1401,6 @@ const App = () => {
                                 )}
                                 {r.status === "待发送" && (
                                   <>
-                                    <Divider orientation="vertical" />
-                                    <Button
-                                      type="link"
-                                      size="small"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        void run(async () => {
-                                          const draft = await api.draft(r.id);
-                                          setEditId(r.id);
-                                          setOriginal(draft.values);
-                                          setValues(draft.values);
-                                          setDrawer("编辑 Offer");
-                                        })
-                                      }
-                                    >
-                                      编辑
-                                    </Button>
                                     <Divider orientation="vertical" />
                                     <Button
                                       type="link"
@@ -1486,6 +1491,8 @@ const App = () => {
                   ))}
                 </>
               )}
+              {record.status === "已发送" &&
+                action("编辑", () => editOffer(record.id), "text", refreshing)}
               {record.templatesChanged && (
                 <Button
                   type="text"
@@ -1610,20 +1617,30 @@ const App = () => {
             values={values}
             onSubmit={() => {
               void run(async () => {
-                if (editId && drawer === "更新邮件和 PDF") {
+                const refresh = drawer === "更新邮件和 PDF";
+                if (editId && refresh) {
                   await api.refreshOffer(editId, values);
-                  setRecord(await api.record(editId));
-                  setHistory((await api.state()).history);
-                  setDrawer("记录详情");
-                  toast.success("邮件和 PDF 已更新");
-                  return;
-                }
-                if (editId) {
+                } else if (editId) {
                   await api.editOffer(editId, values);
                 } else {
                   await api.createOffer(values);
                 }
-                setHistory((await api.state()).history);
+                const { history } = await api.state();
+                setHistory(history);
+                if (
+                  editId &&
+                  (refresh ||
+                    history.some(
+                      (item) => item.id === editId && item.status === "已发送",
+                    ))
+                ) {
+                  setRecord(await api.record(editId));
+                  setDrawer("记录详情");
+                  toast.success(
+                    refresh ? "邮件和 PDF 已更新" : "修改已保存，邮件尚未重发",
+                  );
+                  return;
+                }
                 setDrawer(null);
                 toast.success(
                   editId ? "Offer 修改已保存" : "Offer 已保存，等待发送",

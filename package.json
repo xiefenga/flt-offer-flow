@@ -1,6 +1,6 @@
 {
   "name": "offer-flow",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "本地录用通知书生成与企业 SMTP 发信客户端",
   "type": "module",

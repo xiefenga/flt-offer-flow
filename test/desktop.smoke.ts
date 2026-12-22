@@ -757,7 +757,7 @@ async function main() {
         id,
       );
     });
-    await page.getByRole("button", { name: "查看详情" }).click();
+    await page.getByRole("button", { name: "详情", exact: true }).click();
     await page.getByRole("heading", { name: "测试乙 的录用通知书" }).waitFor();
     await page
       .getByText(
@@ -946,8 +946,8 @@ async function main() {
       has: page.getByRole("button", { name: "重发", exact: true }),
     });
     await page.getByRole("button", { name: "重发", exact: true }).waitFor();
-    assert.equal(await actionsCell.getByRole("separator").count(), 1);
-    await actionsCell.getByRole("button", { name: "查看详情" }).click();
+    assert.equal(await actionsCell.getByRole("separator").count(), 2);
+    await actionsCell.getByRole("button", { name: "详情", exact: true }).click();
     const detailsDrawer = page.getByRole("dialog", { name: "记录详情" });
     await detailsDrawer.waitFor();
     assert.equal(
@@ -973,10 +973,24 @@ async function main() {
       .getByRole("dialog")
       .getByRole("button", { name: "取消" })
       .click();
+    await actionsCell.getByRole("button", { name: "编辑" }).click();
+    const sentEditor = page.getByRole("dialog", { name: "编辑 Offer" });
+    assert.equal(
+      await sentEditor.getByLabel("收件邮箱").inputValue(),
+      "candidate@example.test",
+    );
+    await sentEditor.getByRole("button", { name: "取消" }).click();
+    await sentEditor.waitFor({ state: "hidden" });
     const beforeResend = await page.evaluate(
       async () => (await window.offerFlow.state()).history[0],
     );
     await openSettingsPage("邮箱设置");
+    await page
+      .getByRole("button", {
+        name: "Remove candidate@example.test",
+        exact: true,
+      })
+      .click();
     await page
       .getByRole("button", { name: "Remove hr@example.test", exact: true })
       .click();
@@ -1067,7 +1081,7 @@ async function main() {
         id,
       );
     }, beforeResend.id);
-    await actionsCell.getByRole("button", { name: "查看详情" }).click();
+    await actionsCell.getByRole("button", { name: "详情", exact: true }).click();
     const correspondence = detailsDrawer.getByRole("region", {
       name: "往来邮件",
     });
@@ -1108,6 +1122,34 @@ async function main() {
     await page.keyboard.press("Escape");
     await historyPopup.waitFor({ state: "hidden" });
     await detailsDrawer.waitFor();
+    const beforeEdit = raw;
+    await detailsDrawer
+      .getByRole("button", { name: "编辑", exact: true })
+      .click();
+    const recipient = sentEditor.getByLabel("收件邮箱");
+    await recipient.fill("invalid");
+    const saveEdit = sentEditor.getByRole("button", {
+      name: "保存",
+      exact: true,
+    });
+    await saveEdit.click();
+    await sentEditor.getByText("请输入有效的邮箱地址").waitFor();
+    await recipient.fill("updated@example.test");
+    await sentEditor.getByLabel("候选人姓名").fill("测试丙");
+    await saveEdit.click();
+    await detailsDrawer.getByText("测试丙 · updated@example.test").waitFor();
+    const edited = await page.evaluate(
+      (id) => window.offerFlow.record(id),
+      beforeResend.id,
+    );
+    assert.equal(edited.status, "已发送");
+    assert.equal(edited.replies.length, 4);
+    assert.match(edited.subject, /测试丙/);
+    assert.match(
+      edited.events.at(-1)!.detail,
+      /candidate@example.test.*updated@example.test/,
+    );
+    assert.equal(raw, beforeEdit);
     rejectManager = true;
     await resend.click();
     await page
@@ -1125,7 +1167,7 @@ async function main() {
       beforeResend.id,
     );
     assert.equal(partial.status, "待核实");
-    assert.deepEqual(envelope, ["candidate@example.test"]);
+    assert.deepEqual(envelope, ["updated@example.test"]);
     appendReply(
       "restart",
       "candidate@example.test",

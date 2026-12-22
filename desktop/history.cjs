@@ -5,11 +5,24 @@ function historyStore(db) {
     CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,created TEXT,recipient TEXT,subject TEXT,sender TEXT,status TEXT NOT NULL,detail TEXT,template_hash TEXT NOT NULL,attempt_cc TEXT);
     CREATE TABLE IF NOT EXISTS offer_snapshot(id TEXT PRIMARY KEY REFERENCES history(id), name TEXT NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL, html TEXT NOT NULL, filename TEXT NOT NULL, pdf BLOB NOT NULL,form_data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history_event(id INTEGER PRIMARY KEY, offer_id TEXT NOT NULL REFERENCES history(id), time TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS offer_delivery(message_id TEXT PRIMARY KEY, offer_id TEXT NOT NULL REFERENCES history(id));
+    CREATE TABLE IF NOT EXISTS offer_delivery(message_id TEXT PRIMARY KEY, offer_id TEXT NOT NULL REFERENCES history(id), recipient TEXT);
     CREATE TABLE IF NOT EXISTS offer_reply(message_id TEXT PRIMARY KEY, offer_id TEXT NOT NULL REFERENCES history(id), sender TEXT NOT NULL, time TEXT NOT NULL, body TEXT NOT NULL, kind TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS reply_offer ON offer_reply(offer_id,kind);
     CREATE INDEX IF NOT EXISTS history_event_offer ON history_event(offer_id,id);
   `);
+  if (
+    !db
+      .prepare("PRAGMA table_info(offer_delivery)")
+      .all()
+      .some((column) => column.name === "recipient")
+  ) {
+    atomic(() => {
+      db.exec(`
+        ALTER TABLE offer_delivery ADD COLUMN recipient TEXT;
+        UPDATE offer_delivery SET recipient=(SELECT recipient FROM history WHERE id=offer_delivery.offer_id);
+      `);
+    });
+  }
   const event = db.prepare(
     "INSERT INTO history_event(offer_id,time,status,detail) VALUES (?,?,?,?)",
   );
@@ -44,7 +57,7 @@ function historyStore(db) {
       }
       if (messageId) {
         db.prepare(
-          "INSERT INTO offer_delivery(message_id,offer_id) VALUES (?,?)",
+          "INSERT INTO offer_delivery(message_id,offer_id,recipient) SELECT ?,id,recipient FROM history WHERE id=?",
         ).run(messageId, id);
       }
       event.run(id, new Date().toISOString(), status, detail);
@@ -80,7 +93,10 @@ function historyStore(db) {
     }
     return { html: snapshot.html, pdf: Buffer.from(snapshot.pdf) };
   }
-  const recipientById = db.prepare("SELECT recipient FROM history WHERE id=?");
+  const isRecipient = db.prepare(`
+    SELECT 1 FROM history WHERE id=$id AND recipient=$sender COLLATE NOCASE
+    UNION ALL
+    SELECT 1 FROM offer_delivery WHERE offer_id=$id AND recipient=$sender COLLATE NOCASE LIMIT 1`);
   const match = db.prepare(`
     SELECT DISTINCT offer_id FROM (
       SELECT offer_id FROM offer_delivery WHERE message_id IN (SELECT value FROM json_each($deliveryIds))
@@ -105,10 +121,9 @@ function historyStore(db) {
         .map((row) => row.offer_id);
     },
     addReply(id, messageId, sender, time, body, automated) {
-      const { recipient } = recipientById.get(id);
       const kind = automated
         ? "自动邮件"
-        : recipient.toLowerCase() === sender.toLowerCase()
+        : isRecipient.get({ id, sender })
           ? "候选人回复"
           : "其他来信";
       return db
@@ -178,8 +193,8 @@ function historyStore(db) {
     edit(id, offer, values, filename, pdf, refresh = false) {
       atomic(() => {
         const row = get(id);
-        if (!refresh && row.status !== "待发送") {
-          throw Error("仅待发送记录可以编辑");
+        if (!refresh && !["待发送", "已发送"].includes(row.status)) {
+          throw Error("仅待发送和已发送记录可以编辑");
         }
         if (refresh && row.template_hash === offer.templateHash) {
           return;
@@ -205,7 +220,11 @@ function historyStore(db) {
           row.status,
           refresh
             ? "已按当前模板更新邮件和 PDF"
-            : "已编辑并重新生成邮件和 PDF 附件",
+            : "已编辑并重新生成邮件和 PDF 附件" +
+                (row.recipient === offer.email
+                  ? ""
+                  : `，收件邮箱从 ${row.recipient} 改为 ${offer.email}`) +
+                (row.status === "已发送" ? "，未重发" : ""),
         );
       });
     },
@@ -249,6 +268,8 @@ function historyStore(db) {
         "发送中",
         (resend ? "再次发送，发件账号：" : "发件账号：") +
           sender +
+          "，收件人：" +
+          row.recipient +
           "，抄送：" +
           (cc || "无"),
         sender,

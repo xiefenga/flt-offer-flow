@@ -118,3 +118,43 @@ test("refreshing a template preserves delivery state and in-flight content", () 
     db.close();
   }
 });
+
+test("editing a sent offer keeps legacy deliveries and resends the updated snapshot", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = repository.historyStore(db);
+    const offer = {
+      email: "old@example.test",
+      name: "甲",
+      subject: "通知",
+      body: "正文",
+      html: "<p>正文</p>",
+      templateHash: "initial",
+    };
+    store.create("id", offer, "工程师", "old.pdf", Buffer.from("old"), {});
+    const first = store.claim("id", "hr@example.test");
+    store.finish("id", "已发送");
+    db.exec("ALTER TABLE offer_delivery DROP COLUMN recipient");
+
+    const upgraded = repository.historyStore(db);
+    const email = "new@example.test";
+    upgraded.edit(
+      "id",
+      { ...offer, email, html: "<p>新版</p>" },
+      { email, role: "经理" },
+      "new.pdf",
+      Buffer.from("new"),
+    );
+    assert.throws(() => upgraded.remove("id"));
+    assert.equal(upgraded.draft("id").values.email, email);
+    assert.deepEqual(upgraded.replyTargets([first.messageId]), ["id"]);
+    upgraded.addReply("id", "reply", offer.email, "2026-01-01", "收到", false);
+    assert.equal(upgraded.list()[0].replyCount, 1);
+    const next = upgraded.claim("id", "hr@example.test", true);
+    assert.equal(next.recipient, email);
+    assert.equal(next.html, "<p>新版</p>");
+    assert.equal(next.pdf.toString(), "new");
+  } finally {
+    db.close();
+  }
+});
